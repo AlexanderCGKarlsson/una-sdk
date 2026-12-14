@@ -108,6 +108,8 @@ The SDK or local adapter reads:
 - `UNA_AGENT_TOKEN` — the Una connection bearer token.
 - `UNA_AGENT_PRIVATE_KEY_JWK` — the generated private JWK JSON.
 - `UNA_AGENT_KEY_ID` — its matching key id.
+- `UNA_ATTACHMENT_DIR` — optional, local MCP adapter only: the absolute folder
+  that the attachment tools may read from and save to.
 
 The outbound request is HTTPS with
 `Authorization: Bearer <UNA_AGENT_TOKEN>`. Store all four values in runtime
@@ -160,6 +162,25 @@ It binds to `http://127.0.0.1:3000/mcp`. The MCP client authenticates to that
 local bridge with `UNA_BRIDGE_TOKEN`; the bridge authenticates upstream to Una
 with the different `UNA_AGENT_TOKEN`. Host and Origin are restricted to
 loopback.
+
+### Attachments in the adapter
+
+Set `UNA_ATTACHMENT_DIR` to an absolute folder to turn on three tools. Without
+it they are not offered.
+
+- `una_list_attachments` lists files on a granted event or list item, with
+  decrypted names and types.
+- `una_upload_attachment` encrypts a file from that folder and attaches it. The
+  assistant passes a plain file name, never a path.
+- `una_save_attachment` downloads and decrypts one attachment and saves it as
+  a new file in that folder. It returns the path and metadata, never the file
+  contents.
+
+File bytes never pass through the model. The adapter only reads and writes
+plain file names directly inside the folder. It refuses directories, `..`,
+absolute paths and symlinks, never overwrites a file, and saves decrypted files
+as owner-only (`0600`). Use a dedicated folder for this, not your home folder or
+a synced folder. Decrypted files stay there until you delete them.
 
 ## Access behavior
 

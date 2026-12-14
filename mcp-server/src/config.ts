@@ -3,6 +3,8 @@ export type UnaRuntimeConfig = {
   token: string;
   privateKeyJwk: JsonWebKey;
   publicKeyId: string;
+  /** Absolute folder for attachment files. Attachment tools are off without it. */
+  attachmentDir?: string;
 };
 
 export function loadUnaRuntimeConfig(
@@ -15,6 +17,7 @@ export function loadUnaRuntimeConfig(
       requireEnv(env, "UNA_AGENT_PRIVATE_KEY_JWK"),
     ),
     publicKeyId: requireEnv(env, "UNA_AGENT_KEY_ID"),
+    attachmentDir: env.UNA_ATTACHMENT_DIR?.trim() || undefined,
   };
 }
 

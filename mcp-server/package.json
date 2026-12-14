@@ -1,6 +1,6 @@
 {
   "name": "@unafamily/una-mcp-server",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "scripts": {
@@ -9,6 +9,7 @@
     "build": "tsc -p tsconfig.json",
     "keygen": "node dist/keygen.js",
     "test:smoke": "node test/smoke.mjs",
+    "test:unit": "node --test test/*.test.mjs",
     "typecheck": "tsc --noEmit",
     "start": "node dist/stdio.js",
     "start:http": "node dist/http.js"
