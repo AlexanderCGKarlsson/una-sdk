@@ -12,11 +12,13 @@ export {
   isReadableUnaResult,
 } from "./connection.js";
 export {
+  UnaAttachmentError,
   UnaConfigurationError,
   UnaHttpError,
   UnaMcpError,
 } from "./errors.js";
 export {
+  UNA_ATTACHMENT_MAX_FILE_BYTES,
   UNA_IDEMPOTENCY_KEY_MAX_LENGTH,
   agentReadablePayloadFields,
   createUnaIdempotencyKey,
@@ -31,7 +33,20 @@ export {
 } from "./presets.js";
 export type {
   AgentConnectionContext,
+  AgentReadableEncryptedBytes,
   AgentReadablePayloadFields,
+  AttachmentContentTypeGroup,
+  AttachmentFinalizeUploadArgs,
+  AttachmentFinalizeUploadResult,
+  AttachmentMetadataPayload,
+  AttachmentPolicyFailure,
+  AttachmentPrepareUploadArgs,
+  AttachmentPrepareUploadResult,
+  AttachmentReceipt,
+  AttachmentSummary,
+  AttachmentTarget,
+  AttachmentTargetKind,
+  AttachmentUploadResponse,
   CalendarCreateEventArgs,
   CalendarEventPayload,
   CalendarEventSummary,
@@ -69,13 +84,18 @@ export type {
   UnaCryptoSessionOptions,
 } from "./crypto.js";
 export type {
+  AttachmentUploadOptions,
+  AttachmentUploadPlaintextArgs,
   CalendarCreatePlaintextArgs,
   ListCreatePlaintextArgs,
   ListItemAddPlaintextArgs,
   PersonProfilePayload,
   UnaConnectionKitOptions,
   UnaDoctorCheck,
+  UnaAttachmentFile,
+  UnaAttachmentInfo,
   UnaDoctorResult,
+  UnaReadableAttachment,
   UnaReadableResult,
 } from "./connection.js";
 export type {

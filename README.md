@@ -180,6 +180,82 @@ larger period into consecutive windows of at most 45 days. Call it with
 not supported by the production endpoint. Use `calendar.find_free_slots` with
 granted `personProfileIds` when the task is person-specific availability.
 
+## Attachments
+
+Agents can attach files to, and read files from, events and list items they
+are granted. This needs the `attachments:write` or `attachments:read`
+capability in Una, plus the target's own scope (`calendar:write` /
+`calendar:read:details` for events, `lists:write` / `lists:read` for list
+items) and a grant on that event or list. Private lists are never available.
+Files are encrypted locally with the agent-readable key. Una stores only
+ciphertext, so encrypted files can be at most 10 MB
+(`UNA_ATTACHMENT_MAX_FILE_BYTES`), or less if the household plan limit is lower.
+Uploads are rate-limited per agent.
+
+Upload a file:
+
+```ts
+import { readFile } from "node:fs/promises";
+import { UnaAttachmentError } from "@unafamily/una-sdk";
+
+await una.loadAgentReadableKeys();
+try {
+  const receipt = await una.attachments.upload(
+    {
+      targetKind: "listItem", // or "event"
+      targetId: itemId,
+      bytes: await readFile("swim-schedule.pdf"),
+      displayName: "Swim schedule",
+      contentTypeGroup: "pdf", // "pdf" | "image" | "document"
+      originalFilename: "swim-schedule.pdf",
+      contentTypeIdentifier: "com.adobe.pdf",
+    },
+    { idempotencyKey: `attach:${itemId}:${crypto.randomUUID()}` },
+  );
+  console.log(`Attached ${receipt.id}`);
+} catch (error) {
+  if (!(error instanceof UnaAttachmentError)) throw error;
+  // error.code is Una's code, e.g. storage_quota_full or file_too_large.
+  console.log(`Una refused the upload: ${error.code}`);
+}
+```
+
+`upload` encrypts the file and its metadata, calls
+`attachments.prepare_upload`, POSTs the ciphertext to the returned upload URL
+(without the bearer token), reads `storageId` from the upload response, and
+calls `attachments.finalize_upload`. It derives `<key>:prepare` and
+`<key>:finalize` from your idempotency key and sends both at the top level of
+the request. Use a new idempotency key for each file. If an upload fails, retry
+with a new key, because Una replays the earlier result for the same key for 24
+hours.
+
+Read files:
+
+```ts
+const files = await una.attachments.list({ targetKind: "event", targetId: eventId });
+for (const row of files) {
+  if (row.detailStatus !== "readable") continue; // see row.detailErrorCode
+  const { metadata, bytes } = await una.attachments.read(row);
+  // metadata.displayName, metadata.contentTypeGroup, bytes: Uint8Array
+}
+```
+
+`list` decrypts each row's metadata locally. `read` downloads the ciphertext
+from `GET /attachments/download` on the configured endpoint with the bearer
+token, which re-checks the grant on every download, and then decrypts it
+locally. The SDK only sends the token to that route on the configured host,
+whatever `downloadPath` a response contains.
+
+Lower-level building blocks are available when you need your own flow:
+`una.raw.attachments.list / prepareUpload / uploadCiphertext / finalizeUpload /
+download` handle ciphertext only, and `una.crypto.encryptBytes /
+decryptBytes` encrypt and decrypt bytes with the agent-readable key. Policy
+failures from `prepareUpload` and `finalizeUpload` come back as
+`{ ok: false, code }` results, not as thrown errors.
+
+The SDK rejects `idempotencyKey` or `requestId` inside `arguments` before
+sending. Una would answer with a generic `bad_request`.
+
 ## Treat content as untrusted data
 
 Decrypted event text, list text, notes, and linked web pages are user-controlled

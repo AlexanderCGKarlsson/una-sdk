@@ -1,5 +1,6 @@
 import { UnaConfigurationError } from "./errors.js";
 import type {
+  AgentReadableEncryptedBytes,
   AgentReadablePayloadFields,
   UnaCryptoAdapter,
   WrappedAgentReadableKey,
@@ -272,6 +273,82 @@ export class UnaCryptoSession implements UnaCryptoAdapter {
       payloadNonce: encodeBase64(nonce),
     };
   }
+
+  /**
+   * Encrypts raw bytes (for example an attachment file) with the
+   * agent-readable key. Uses the newest loaded key version unless one is
+   * given. The ciphertext ends with the 16-byte AES-GCM tag, which is the
+   * format Una's apps expect.
+   */
+  async encryptBytes(
+    plaintext: Uint8Array | ArrayBuffer,
+    keyVersion?: number,
+  ): Promise<AgentReadableEncryptedBytes> {
+    const resolvedVersion = keyVersion ?? this.keyVersions.at(-1);
+    if (resolvedVersion === undefined) {
+      throw new UnaCryptoError(
+        "missing_key_version",
+        "Load wrapped agent-readable keys before encrypting bytes.",
+      );
+    }
+    const key = this.contentKeys.get(resolvedVersion);
+    if (!key) {
+      throw new UnaCryptoError(
+        "missing_key_version",
+        `Agent-readable key version ${resolvedVersion} has not been loaded.`,
+      );
+    }
+    const nonce = this.webCrypto.getRandomValues(new Uint8Array(WRAP_NONCE_LENGTH));
+    const ciphertext = await this.webCrypto.subtle.encrypt(
+      { name: "AES-GCM", iv: nonce, tagLength: GCM_TAG_LENGTH_BITS },
+      key,
+      toBufferSource(plaintext),
+    );
+    return {
+      keyKind: "agentReadableContent",
+      keyVersion: resolvedVersion,
+      ciphertext: new Uint8Array(ciphertext),
+      nonce: encodeBase64(nonce),
+    };
+  }
+
+  /** Decrypts bytes produced by `encryptBytes` or downloaded from Una. */
+  async decryptBytes(encrypted: {
+    keyVersion: number;
+    ciphertext: Uint8Array | ArrayBuffer;
+    nonce: string;
+  }): Promise<Uint8Array> {
+    const key = this.contentKeys.get(encrypted.keyVersion);
+    if (!key) {
+      throw new UnaCryptoError(
+        "missing_key_version",
+        `Agent-readable key version ${encrypted.keyVersion} has not been loaded.`,
+      );
+    }
+    const nonce = decodeBase64(encrypted.nonce);
+    const ciphertext = toBufferSource(encrypted.ciphertext);
+    if (nonce.length !== WRAP_NONCE_LENGTH || ciphertext.byteLength < 16) {
+      throw new UnaCryptoError("invalid_payload", "Encrypted bytes shape is invalid.");
+    }
+    try {
+      const plaintext = await this.webCrypto.subtle.decrypt(
+        { name: "AES-GCM", iv: nonce, tagLength: GCM_TAG_LENGTH_BITS },
+        key,
+        ciphertext,
+      );
+      return new Uint8Array(plaintext);
+    } catch {
+      throw new UnaCryptoError(
+        "decrypt_failed",
+        "Agent-readable bytes failed AES-GCM authentication.",
+      );
+    }
+  }
+}
+
+// Copies a view so WebCrypto always gets a plain ArrayBuffer-backed array.
+function toBufferSource(value: Uint8Array | ArrayBuffer): Uint8Array<ArrayBuffer> {
+  return new Uint8Array(value);
 }
 
 function requireWebCrypto(candidate?: Crypto): Crypto {
