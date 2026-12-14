@@ -172,6 +172,42 @@ items in that list inherit assistant-readable encryption. If repair skips
 items, report their identifiers to the user; other items may still work. The
 user can recreate or edit-and-save a failed item in Una, then retry.
 
+## Attachment rules
+
+Attachments need `attachments:write` or `attachments:read`, plus the target's
+own scope and grant. They are available on events and on items in granted
+lists, never on private lists. Encrypt the file and its metadata with the
+agent-readable key, using the same `keyVersion` for both. The ciphertext is
+followed by its 16-byte tag, with a 12-byte nonce and no AAD. Send byte fields
+as standard base64. Encrypted files can be at most 10 MB.
+
+Upload:
+
+1. `attachments.prepare_upload` with `targetKind` (`event` or `listItem`),
+   `targetId`, `encryptedByteSize` (ciphertext plus tag), and
+   `contentTypeGroup` (`pdf`, `image`, or `document`). The result has `ok`.
+   When `ok` is `false`, report its `code`, for example `storage_quota_full`.
+2. POST the ciphertext to `uploadUrl` with
+   `Content-Type: application/octet-stream` and no Una token. Read
+   `storageId` from the JSON response.
+3. Within 10 minutes, call `attachments.finalize_upload` with `reservationId`,
+   `storageId`, the same target, `keyKind`, `keyVersion`, `fileNonce`,
+   `metadataCiphertext`, and `metadataNonce`. The encrypted metadata JSON is
+   `{"displayName", "contentTypeGroup", "originalFilename"?,
+   "contentTypeIdentifier"?}`.
+
+Both calls are writes. Put `idempotencyKey` at the top level of the request,
+next to `tool` and `arguments`, never inside `arguments`. Any unknown field in
+`arguments` returns a generic `bad_request`. Use a new key for each file and for
+each retry of a failed upload.
+
+Read: `attachments.list` returns an array of rows with `fileNonce`,
+`fileKeyVersion`, `metadataCiphertext`, `metadataNonce`,
+`metadataKeyVersion`, and `downloadPath`. GET `downloadPath` on the configured
+Una host with the bearer token. Never send the token to any other host. Decrypt
+the file with `fileNonce` and `fileKeyVersion`, and the metadata with
+`metadataNonce` and `metadataKeyVersion`.
+
 ## Diagnose
 
 - `public_key_not_registered`: register the generated public value and key id.

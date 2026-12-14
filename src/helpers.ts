@@ -12,6 +12,8 @@ export type UnaWriteToolName =
   | "lists.update_item"
   | "lists.set_item_checked"
   | "lists.bulk_set_items_checked"
+  | "attachments.prepare_upload"
+  | "attachments.finalize_upload"
   | "shopping.create_list"
   | "shopping.update_list"
   | "shopping.add_item"
@@ -28,6 +30,12 @@ export type UnaIdempotencyKeyOptions = {
 };
 
 export const UNA_IDEMPOTENCY_KEY_MAX_LENGTH = 160;
+
+/**
+ * Largest encrypted attachment an agent may upload (ciphertext including the
+ * 16-byte AES-GCM tag). The household's plan limit can be lower.
+ */
+export const UNA_ATTACHMENT_MAX_FILE_BYTES = 10 * 1024 * 1024;
 
 export function createUnaIdempotencyKey(
   tool: UnaWriteToolName,

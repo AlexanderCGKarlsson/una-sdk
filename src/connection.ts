@@ -1,11 +1,21 @@
 import { UnaMcpClient } from "./client.js";
 import type { CalendarListEventsArgs } from "./client.js";
-import { UnaConfigurationError } from "./errors.js";
-import { agentReadablePayloadFields } from "./helpers.js";
+import { UnaAttachmentError, UnaConfigurationError } from "./errors.js";
+import {
+  UNA_ATTACHMENT_MAX_FILE_BYTES,
+  UNA_IDEMPOTENCY_KEY_MAX_LENGTH,
+  agentReadablePayloadFields,
+} from "./helpers.js";
 import { UnaCryptoError, UnaCryptoSession } from "./crypto.js";
 import type {
   AgentConnectionContext,
   AgentReadablePayloadFields,
+  AttachmentContentTypeGroup,
+  AttachmentMetadataPayload,
+  AttachmentPolicyFailure,
+  AttachmentReceipt,
+  AttachmentSummary,
+  AttachmentTarget,
   CalendarEventPayload,
   CalendarEventSummary,
   FetchLike,
@@ -89,6 +99,45 @@ export type ListItemAddPlaintextArgs = {
   dueAllDay?: boolean;
   reminderMinutesBefore?: number;
 };
+
+export type AttachmentUploadPlaintextArgs = AttachmentTarget & {
+  /** The plaintext file. It is encrypted locally before anything is sent. */
+  bytes: Uint8Array | ArrayBuffer;
+  displayName: string;
+  contentTypeGroup: AttachmentContentTypeGroup;
+  originalFilename?: string;
+  /** Apple Uniform Type Identifier, for example `com.adobe.pdf`. */
+  contentTypeIdentifier?: string;
+};
+
+export type AttachmentUploadOptions = {
+  /**
+   * One key per new file. The SDK derives `<key>:prepare` and
+   * `<key>:finalize`, so it can be at most 151 characters. If an upload
+   * fails, retry with a new key.
+   */
+  idempotencyKey: string;
+  signal?: AbortSignal;
+};
+
+type AttachmentMetadataCiphertextKey = "metadataCiphertext" | "metadataNonce";
+
+export type UnaAttachmentInfo = Omit<AttachmentSummary, AttachmentMetadataCiphertextKey>;
+
+export type UnaReadableAttachment = UnaAttachmentInfo & {
+  detailStatus: "readable" | "unavailable";
+  metadata: AttachmentMetadataPayload | null;
+  detailErrorCode?: string;
+};
+
+export type UnaAttachmentFile = {
+  attachment: UnaAttachmentInfo;
+  metadata: AttachmentMetadataPayload;
+  /** Decrypted file bytes. Keep them in memory or local storage you control. */
+  bytes: Uint8Array;
+};
+
+const AES_GCM_TAG_BYTES = 16;
 
 export class UnaConnectionKit {
   readonly raw: UnaMcpClient;
@@ -366,6 +415,143 @@ export class UnaConnectionKit {
     },
   };
 
+  readonly attachments = {
+    /**
+     * Lists agent-readable attachments on a granted event or list item and
+     * decrypts each row's metadata locally.
+     */
+    list: async (target: AttachmentTarget): Promise<UnaReadableAttachment[]> => {
+      const rows = await this.raw.attachments.list(target);
+      return await Promise.all(rows.map((row) => this.readableAttachment(row)));
+    },
+
+    /**
+     * Encrypts a file and its metadata locally, then runs
+     * prepare_upload -> POST ciphertext -> finalize_upload.
+     * Throws UnaAttachmentError with Una's code when policy refuses it.
+     */
+    upload: async (
+      args: AttachmentUploadPlaintextArgs,
+      options: AttachmentUploadOptions,
+    ): Promise<AttachmentReceipt> => {
+      const keys = attachmentIdempotencyKeys(options?.idempotencyKey);
+      if (typeof args.displayName !== "string" || !args.displayName.trim()) {
+        throw new UnaConfigurationError("Attachment uploads require a displayName.");
+      }
+      if (args.bytes.byteLength + AES_GCM_TAG_BYTES > UNA_ATTACHMENT_MAX_FILE_BYTES) {
+        throw new UnaAttachmentError(
+          "file_too_large",
+          `Encrypted attachments can be at most ${UNA_ATTACHMENT_MAX_FILE_BYTES} bytes.`,
+        );
+      }
+      const target = { targetKind: args.targetKind, targetId: args.targetId };
+      const metadataPayload: AttachmentMetadataPayload = {
+        displayName: args.displayName,
+        contentTypeGroup: args.contentTypeGroup,
+      };
+      if (args.originalFilename !== undefined) {
+        metadataPayload.originalFilename = args.originalFilename;
+      }
+      if (args.contentTypeIdentifier !== undefined) {
+        metadataPayload.contentTypeIdentifier = args.contentTypeIdentifier;
+      }
+
+      const file = await this.crypto.encryptBytes(args.bytes);
+      const metadata = await this.crypto.encryptAgentReadableJson(
+        metadataPayload,
+        file.keyVersion,
+      );
+
+      const prepared = await this.raw.attachments.prepareUpload(
+        {
+          ...target,
+          encryptedByteSize: file.ciphertext.byteLength,
+          contentTypeGroup: args.contentTypeGroup,
+        },
+        { idempotencyKey: keys.prepare, signal: options.signal },
+      );
+      if (!prepared.ok) throw attachmentPolicyError(prepared);
+
+      const { storageId } = await this.raw.attachments.uploadCiphertext(
+        prepared.uploadUrl,
+        file.ciphertext,
+        { signal: options.signal },
+      );
+
+      const finalized = await this.raw.attachments.finalizeUpload(
+        {
+          ...target,
+          reservationId: prepared.reservationId,
+          storageId,
+          keyKind: "agentReadableContent",
+          keyVersion: file.keyVersion,
+          fileNonce: file.nonce,
+          metadataCiphertext: metadata.payloadCiphertext,
+          metadataNonce: metadata.payloadNonce,
+        },
+        { idempotencyKey: keys.finalize, signal: options.signal },
+      );
+      if (!finalized.ok) throw attachmentPolicyError(finalized);
+      return finalized.attachment;
+    },
+
+    /**
+     * Downloads one attachment through Una's token-checked route and decrypts
+     * the file and its metadata locally. Pass a row from `list` (either layer).
+     */
+    read: async (
+      attachment: AttachmentSummary | UnaReadableAttachment,
+      options: { signal?: AbortSignal } = {},
+    ): Promise<UnaAttachmentFile> => {
+      const metadata =
+        "metadata" in attachment && attachment.metadata
+          ? attachment.metadata
+          : await this.decryptAttachmentMetadata(attachment);
+      const ciphertext = await this.raw.attachments.download(attachment, options);
+      const bytes = await this.crypto.decryptBytes({
+        keyVersion: attachment.fileKeyVersion,
+        ciphertext,
+        nonce: attachment.fileNonce,
+      });
+      return { attachment: attachmentInfo(attachment), metadata, bytes };
+    },
+  };
+
+  private async readableAttachment(
+    row: AttachmentSummary,
+  ): Promise<UnaReadableAttachment> {
+    const info = attachmentInfo(row);
+    try {
+      const metadata = await this.decryptAttachmentMetadata(row);
+      return { ...info, detailStatus: "readable", metadata };
+    } catch (error) {
+      return {
+        ...info,
+        detailStatus: "unavailable",
+        metadata: null,
+        detailErrorCode:
+          error instanceof UnaCryptoError ? error.code : "decrypt_failed",
+      };
+    }
+  }
+
+  private async decryptAttachmentMetadata(
+    attachment: Partial<Pick<AttachmentSummary, AttachmentMetadataCiphertextKey>> &
+      Pick<AttachmentSummary, "metadataKeyVersion">,
+  ): Promise<AttachmentMetadataPayload> {
+    if (!attachment.metadataCiphertext || !attachment.metadataNonce) {
+      throw new UnaConfigurationError(
+        "Attachment row has no readable metadata. Pass a row from attachments.list.",
+      );
+    }
+    return await this.crypto.decryptAgentReadableJson<AttachmentMetadataPayload>({
+      keyKind: "agentReadableContent",
+      keyVersion: attachment.metadataKeyVersion,
+      payloadCiphertext: attachment.metadataCiphertext,
+      payloadNonce: attachment.metadataNonce,
+    });
+  }
+
   private async readableRecord<TRecord, TPayload>(
     record: TRecord,
   ): Promise<UnaReadableResult<TRecord, TPayload>> {
@@ -401,6 +587,52 @@ function withoutEncryptedPayloadFields<TRecord>(
     ...metadata
   } = record as TRecord & Record<EncryptedPayloadKey, unknown>;
   return metadata;
+}
+
+function attachmentInfo(
+  attachment: AttachmentSummary | UnaReadableAttachment,
+): UnaAttachmentInfo {
+  return {
+    id: attachment.id,
+    targetKind: attachment.targetKind,
+    targetId: attachment.targetId,
+    byteSize: attachment.byteSize,
+    storageSha256: attachment.storageSha256,
+    contentTypeGroup: attachment.contentTypeGroup,
+    keyKind: attachment.keyKind,
+    fileNonce: attachment.fileNonce,
+    fileKeyVersion: attachment.fileKeyVersion,
+    metadataKeyVersion: attachment.metadataKeyVersion,
+    uploadedByAgent: attachment.uploadedByAgent,
+    createdAt: attachment.createdAt,
+    downloadPath: attachment.downloadPath,
+  };
+}
+
+function attachmentIdempotencyKeys(idempotencyKey: unknown) {
+  if (typeof idempotencyKey !== "string" || !idempotencyKey.trim()) {
+    throw new UnaConfigurationError(
+      "Attachment uploads are side-effecting and require options.idempotencyKey.",
+    );
+  }
+  const base = idempotencyKey.trim();
+  const keys = { prepare: `${base}:prepare`, finalize: `${base}:finalize` };
+  if (keys.finalize.length > UNA_IDEMPOTENCY_KEY_MAX_LENGTH) {
+    throw new UnaConfigurationError(
+      `Attachment idempotencyKey can be at most ${UNA_IDEMPOTENCY_KEY_MAX_LENGTH - ":finalize".length} characters.`,
+    );
+  }
+  return keys;
+}
+
+function attachmentPolicyError(failure: AttachmentPolicyFailure) {
+  const code = typeof failure.code === "string" && failure.code ? failure.code : "attachment_refused";
+  return new UnaAttachmentError(
+    code,
+    typeof failure.message === "string" && failure.message
+      ? failure.message
+      : `Una refused the attachment upload (${code}).`,
+  );
 }
 
 export function isReadableUnaResult<TRecord, TPayload>(

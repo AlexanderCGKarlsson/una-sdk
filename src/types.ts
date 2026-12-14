@@ -342,3 +342,101 @@ export type ListBulkAddItemsResult = {
 export type ListBulkSetItemsCheckedResult = {
   items: ListItemCheckedResult[];
 };
+
+export type AttachmentTargetKind = "event" | "listItem";
+
+export type AttachmentContentTypeGroup = "pdf" | "image" | "document";
+
+export type AttachmentTarget = {
+  targetKind: AttachmentTargetKind;
+  targetId: UnaId;
+};
+
+/**
+ * Plaintext attachment metadata. It is encrypted locally with the same
+ * agent-readable key version as the file and never sent to Una in the clear.
+ */
+export type AttachmentMetadataPayload = {
+  displayName: string;
+  contentTypeGroup: AttachmentContentTypeGroup;
+  originalFilename?: string;
+  /** Apple Uniform Type Identifier, for example `com.adobe.pdf`. */
+  contentTypeIdentifier?: string;
+};
+
+/** One row returned by `attachments.list` (a plain array). */
+export type AttachmentSummary = AttachmentTarget & {
+  id: UnaId;
+  byteSize: number;
+  storageSha256: string | null;
+  contentTypeGroup: AttachmentContentTypeGroup;
+  keyKind: "agentReadableContent";
+  fileNonce: Base64String;
+  fileKeyVersion: number;
+  metadataCiphertext: Base64String;
+  metadataNonce: Base64String;
+  metadataKeyVersion: number;
+  uploadedByAgent: boolean;
+  createdAt: MillisecondsSinceEpoch;
+  downloadPath: string;
+};
+
+export type AttachmentPrepareUploadArgs = AttachmentTarget & {
+  /** Size of the ciphertext you will upload, including the 16-byte AES-GCM tag. */
+  encryptedByteSize: number;
+  contentTypeGroup: AttachmentContentTypeGroup;
+};
+
+/** Policy failures arrive as a successful MCP call with `ok: false`. */
+export type AttachmentPolicyFailure = {
+  ok: false;
+  code: string;
+  message?: string;
+};
+
+export type AttachmentPrepareUploadResult =
+  | {
+      ok: true;
+      uploadUrl: string;
+      reservationId: UnaId;
+      expiresAt: MillisecondsSinceEpoch;
+      maxFileBytes: number;
+    }
+  | AttachmentPolicyFailure;
+
+export type AttachmentFinalizeUploadArgs = AttachmentTarget & {
+  reservationId: UnaId;
+  storageId: UnaId;
+  keyKind: "agentReadableContent";
+  keyVersion: number;
+  fileNonce: Base64String;
+  metadataCiphertext: Base64String;
+  metadataNonce: Base64String;
+};
+
+export type AttachmentReceipt = AttachmentTarget & {
+  id: UnaId;
+  byteSize: number;
+  contentTypeGroup: AttachmentContentTypeGroup;
+  keyKind: "agentReadableContent";
+  createdAt: MillisecondsSinceEpoch;
+};
+
+export type AttachmentFinalizeUploadResult =
+  | {
+      ok: true;
+      attachment: AttachmentReceipt;
+    }
+  | AttachmentPolicyFailure;
+
+export type AttachmentUploadResponse = {
+  storageId: UnaId;
+};
+
+/** File bytes encrypted with the agent-readable key. `ciphertext` ends with the AES-GCM tag. */
+export type AgentReadableEncryptedBytes = {
+  keyKind: "agentReadableContent";
+  keyVersion: number;
+  ciphertext: Uint8Array;
+  nonce: Base64String;
+};

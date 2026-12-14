@@ -1,10 +1,18 @@
 import {
+  UnaAttachmentError,
   UnaConfigurationError,
   UnaHttpError,
   UnaMcpError,
 } from "./errors.js";
 import type {
   AgentConnectionContext,
+  AttachmentFinalizeUploadArgs,
+  AttachmentFinalizeUploadResult,
+  AttachmentPrepareUploadArgs,
+  AttachmentPrepareUploadResult,
+  AttachmentSummary,
+  AttachmentTarget,
+  AttachmentUploadResponse,
   CalendarCreateEventArgs,
   CalendarEventSummary,
   CalendarFindFreeSlotsArgs,
@@ -38,6 +46,8 @@ type CallOptions = McpRequestOptions & {
 };
 
 const MAX_CALENDAR_LIST_RANGE_MS = 45 * 24 * 60 * 60 * 1000;
+const ATTACHMENT_DOWNLOAD_PATH = "/attachments/download";
+const ENVELOPE_FIELDS = ["idempotencyKey", "requestId"] as const;
 
 export type CalendarListEventsArgs = {
   start: number;
@@ -215,6 +225,135 @@ export class UnaMcpClient {
       ),
   };
 
+  readonly attachments = {
+    /** Lists agent-readable attachments on one granted event or list item. */
+    list: (args: AttachmentTarget, options: McpRequestOptions = {}) =>
+      this.callTool<AttachmentSummary[]>(
+        "attachments.list",
+        { targetKind: args.targetKind, targetId: args.targetId },
+        options,
+      ),
+
+    /** Reserves an upload. Check `ok`: policy failures are not thrown. */
+    prepareUpload: (
+      args: AttachmentPrepareUploadArgs,
+      options: McpRequestOptions,
+    ) =>
+      this.callWriteTool<AttachmentPrepareUploadResult>(
+        "attachments.prepare_upload",
+        {
+          targetKind: args.targetKind,
+          targetId: args.targetId,
+          encryptedByteSize: args.encryptedByteSize,
+          contentTypeGroup: args.contentTypeGroup,
+        },
+        options,
+      ),
+
+    /** Attaches uploaded ciphertext. Check `ok`: policy failures are not thrown. */
+    finalizeUpload: (
+      args: AttachmentFinalizeUploadArgs,
+      options: McpRequestOptions,
+    ) =>
+      this.callWriteTool<AttachmentFinalizeUploadResult>(
+        "attachments.finalize_upload",
+        {
+          reservationId: args.reservationId,
+          storageId: args.storageId,
+          targetKind: args.targetKind,
+          targetId: args.targetId,
+          keyKind: args.keyKind,
+          keyVersion: args.keyVersion,
+          fileNonce: args.fileNonce,
+          metadataCiphertext: args.metadataCiphertext,
+          metadataNonce: args.metadataNonce,
+        },
+        options,
+      ),
+
+    /**
+     * POSTs ciphertext to the `uploadUrl` from `prepareUpload` and returns the
+     * `storageId` from the upload response. The bearer token is never sent to
+     * the upload URL.
+     */
+    uploadCiphertext: async (
+      uploadUrl: string,
+      ciphertext: Uint8Array,
+      options: { signal?: AbortSignal } = {},
+    ): Promise<AttachmentUploadResponse> => {
+      const url = requireSecureUrl(uploadUrl, "invalid_upload_url");
+      let response: Response;
+      try {
+        response = await this.fetchImpl(url, {
+          method: "POST",
+          redirect: "error",
+          headers: { "content-type": "application/octet-stream" },
+          body: new Uint8Array(ciphertext),
+          signal: options.signal,
+        });
+      } catch (error) {
+        if (options.signal?.aborted) throw error;
+        throw new UnaAttachmentError(
+          "upload_failed",
+          "The encrypted attachment upload could not be sent.",
+        );
+      }
+      if (!response.ok) {
+        throw new UnaAttachmentError(
+          "upload_failed",
+          `The encrypted attachment upload returned HTTP ${response.status}.`,
+          response.status,
+        );
+      }
+      const body = (await response.json().catch(() => null)) as
+        | { storageId?: unknown }
+        | null;
+      if (!body || typeof body.storageId !== "string" || !body.storageId) {
+        throw new UnaAttachmentError(
+          "invalid_upload_response",
+          "The upload response did not include a storageId.",
+          response.status,
+        );
+      }
+      return { storageId: body.storageId };
+    },
+
+    /**
+     * Downloads an attachment's ciphertext through Una's token-checked
+     * download route. Accepts a row from `list` or its `downloadPath`.
+     */
+    download: async (
+      attachment: Pick<AttachmentSummary, "downloadPath"> | string,
+      options: { signal?: AbortSignal } = {},
+    ): Promise<Uint8Array> => {
+      if (!this.token) {
+        throw new UnaConfigurationError(
+          "Attachment downloads require an Una agent bearer token.",
+        );
+      }
+      const url = this.attachmentDownloadUrl(
+        typeof attachment === "string" ? attachment : attachment.downloadPath,
+      );
+      const response = await this.fetchImpl(url, {
+        method: "GET",
+        redirect: "error",
+        headers: {
+          accept: "application/octet-stream",
+          authorization: `Bearer ${this.token}`,
+        },
+        signal: options.signal,
+      });
+      if (!response.ok) {
+        await readMcpResponse<never>(response);
+        throw new UnaHttpError(
+          response.status,
+          `Una returned HTTP ${response.status}.`,
+        );
+      }
+      return new Uint8Array(await response.arrayBuffer());
+    },
+  };
+
   async getManifest(): Promise<McpCapabilityManifest> {
     const response = await this.fetchImpl(this.endpoint, {
       method: "GET",
@@ -229,6 +368,7 @@ export class UnaMcpClient {
     args: unknown = {},
     options: CallOptions = {},
   ): Promise<T> {
+    rejectEnvelopeFieldsInArguments(tool, args);
     const authRequired = options.authRequired ?? true;
     const headers: Record<string, string> = {
       accept: "application/json",
@@ -272,6 +412,66 @@ export class UnaMcpClient {
     }
     return await this.callTool<T>(tool, args, options);
   }
+
+  // Only Una's own download route on the configured MCP host may receive the
+  // bearer token, whatever downloadPath a response contains.
+  private attachmentDownloadUrl(downloadPath: string): URL {
+    const invalid = () =>
+      new UnaAttachmentError(
+        "invalid_download_path",
+        `Attachment downloadPath must be ${ATTACHMENT_DOWNLOAD_PATH}?attachmentId=... on the configured Una endpoint.`,
+      );
+    if (
+      typeof downloadPath !== "string" ||
+      !downloadPath.startsWith(`${ATTACHMENT_DOWNLOAD_PATH}?`)
+    ) {
+      throw invalid();
+    }
+    const url = new URL(downloadPath, this.endpoint.origin);
+    if (
+      url.origin !== this.endpoint.origin ||
+      url.pathname !== ATTACHMENT_DOWNLOAD_PATH ||
+      !url.searchParams.get("attachmentId")
+    ) {
+      throw invalid();
+    }
+    return url;
+  }
+}
+
+function rejectEnvelopeFieldsInArguments(tool: string, args: unknown): void {
+  if (!args || typeof args !== "object" || Array.isArray(args)) return;
+  for (const field of ENVELOPE_FIELDS) {
+    if (Object.hasOwn(args, field)) {
+      throw new UnaConfigurationError(
+        `Tool ${tool}: ${field} belongs at the top level of the request, not in arguments. Pass it in the request options instead.`,
+      );
+    }
+  }
+}
+
+function requireSecureUrl(value: string, code: string): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new UnaAttachmentError(code, "The upload URL is not a valid URL.");
+  }
+  const loopback =
+    parsed.hostname === "localhost" ||
+    parsed.hostname === "127.0.0.1" ||
+    parsed.hostname === "[::1]";
+  if (
+    parsed.username ||
+    parsed.password ||
+    (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && loopback))
+  ) {
+    throw new UnaAttachmentError(
+      code,
+      "The upload URL must use HTTPS without credentials.",
+    );
+  }
+  return parsed;
 }
 
 function validateCalendarListEventsArgs(args: CalendarListEventsArgs): void {
