@@ -26,7 +26,7 @@
     "build:mcp": "npm --prefix mcp-server run build",
     "prepack": "npm run build",
     "test": "npm run build && node --test test/*.test.mjs",
-    "test:all": "npm test && npm run build:mcp && npm --prefix mcp-server run typecheck && npm --prefix mcp-server run test:smoke",
+    "test:all": "npm test && npm run build:mcp && npm --prefix mcp-server run typecheck && npm --prefix mcp-server run test:unit && npm --prefix mcp-server run test:smoke",
     "audit:release": "node scripts/audit-release.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },

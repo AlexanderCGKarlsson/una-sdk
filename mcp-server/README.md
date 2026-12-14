@@ -8,6 +8,8 @@ decrypted `una_*` tools.
 - `src/server.ts` registers the shared `una_*` tools.
 - `src/stdio.ts` serves local MCP hosts over stdio.
 - `src/http.ts` serves bearer-protected MCP at loopback `/mcp`.
+- `src/attachmentFiles.ts` confines attachment tools to `UNA_ATTACHMENT_DIR`
+  (plain file names only, no symlinks, no overwrites, owner-only saves).
 - `src/keygen.ts` generates the P-256 connection key without printing the
   private key.
 
