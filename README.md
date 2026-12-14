@@ -23,6 +23,10 @@ household content.
 Integrate with `SKILL.md` alone, use the optional TypeScript SDK, or run the
 local MCP adapter.
 
+Use a patched Node.js runtime: 22.23.4 or later on 22.x, 24.22.1 or later on 24.x,
+or 26.12.1 or later on 26.x. Node 20 is no longer supported. `.nvmrc` pins the
+local development and CI baseline.
+
 ## Choose how to integrate
 
 ### SKILL.md only
